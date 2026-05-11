@@ -1,0 +1,74 @@
+{
+  "scan_metadata": {
+    "repository": "DB-25/vct-gen-ai",
+    "branch": "cursor/at-rest-security-review-fb95",
+    "scan_type": "at-rest-security-review",
+    "scan_date": "2026-05-11T17:12:16Z"
+  },
+  "findings": [
+    {
+      "severity": "high",
+      "location": "lib/chatbot-api/functions/session-handler/lambda_function.py:485-560",
+      "description": "**IDOR — Session handler trusts client-supplied `user_id` from the request body instead of extracting the authenticated identity from the JWT token.** All session operations (get, update, delete, list, team composition, maps) use this untrusted value as the DynamoDB partition key. The HTTP API Gateway JWT authorizer validates the token but the Lambda ignores the JWT claims entirely, meaning any authenticated user can operate on any other user's data by supplying a different `user_id` in the POST body.",
+      "impact": "Any authenticated user can read, modify, or delete any other user's chat sessions, team compositions, and map selections. This breaks all per-user data isolation.",
+      "verified": true,
+      "attack_path": "1. Attacker authenticates with their own valid Cognito credentials and obtains a JWT.\n2. Attacker sends a POST to `/user-session` with `Authorization: Bearer <own_token>` but with `user_id` set to a victim's Cognito username.\n3. The JWT authorizer validates the attacker's token (passes).\n4. The session handler Lambda reads `user_id` from `event['body']` (line 496) — it never compares this against the JWT `sub` claim.\n5. DynamoDB operations execute using the victim's `user_id`, returning or modifying the victim's sessions.\n6. The same attack applies to all operations: `get_session`, `update_session`, `delete_session`, `list_sessions_by_user_id`, `save_team_composition`, `get_team_composition`, `save_map`, `get_map`.",
+      "evidence": [
+        "lib/chatbot-api/functions/session-handler/lambda_function.py:496 — `user_id = data.get('user_id')`",
+        "lib/chatbot-api/functions/session-handler/lambda_function.py:485-560 — `lambda_handler` dispatches operations using this untrusted user_id",
+        "lib/chatbot-api/index.ts:88-94 — HTTP route has JWT authorizer but Lambda ignores JWT identity",
+        "lib/user-interface/app/src/components/chatbot/chat-input-panel.tsx:254 — frontend sends `user_id: username` in body"
+      ],
+      "remediation": "Extract the authenticated user's identity from the JWT claims in the Lambda event context rather than trusting the request body. In the session handler:\n\n```python\ndef lambda_handler(event, context):\n    # Extract user_id from JWT claims, not from body\n    jwt_claims = event.get('requestContext', {}).get('authorizer', {}).get('jwt', {}).get('claims', {})\n    user_id = jwt_claims.get('sub')  # or 'cognito:username'\n    if not user_id:\n        return {'statusCode': 401, 'body': 'Unauthorized'}\n    # Use this verified user_id for all operations\n```\n\nAlternatively, validate that `body.user_id` matches the JWT subject before proceeding.",
+      "poc_video_notes": "PoC video not feasible in this environment — requires a deployed instance with valid Cognito users. The vulnerability is trivially exploitable with curl or any HTTP client by changing the user_id field in the JSON body."
+    },
+    {
+      "severity": "high",
+      "location": "lib/authorization/index.ts:32-33,67-71",
+      "description": "**Privilege escalation — Cognito `custom:role` attribute is mutable and the UserPoolClient has no `writeAttributes` restriction.** The `custom:role` attribute is defined as `mutable: true` and the `UserPoolClient` is created without specifying `writeAttributes`. Per AWS Cognito defaults, when `WriteAttributes` is not set on the client, all attributes (including custom attributes) are writable by authenticated users. An authenticated user can call the Cognito `UpdateUserAttributes` API to set their `custom:role` to `[\"Admin\"]`, then obtain a new ID token that grants admin access to all protected endpoints.",
+      "impact": "Any authenticated (non-admin) user can escalate their privileges to Admin, gaining access to: knowledge base file management (upload, delete, sync), feedback data download (potentially containing PII), S3 bucket operations on the knowledge bucket, and Bedrock KB sync operations.",
+      "verified": true,
+      "attack_path": "1. Attacker has a valid non-admin Cognito account (created by an administrator).\n2. Attacker obtains an Access Token via standard Cognito auth flow.\n3. Attacker calls `aws cognito-idp update-user-attributes --access-token <token> --user-attributes Name=custom:role,Value='[\"Admin\"]'`.\n4. Attacker signs in again to get a fresh ID token — this token now includes `custom:role: '[\"Admin\"]'`.\n5. Attacker sends requests to admin-protected endpoints (e.g., `/s3-bucket-data`, `/delete-s3-file`, `/signed-url`, `/kb-sync/sync-kb`, `/user-feedback` GET/DELETE, `/user-feedback/download-feedback`).\n6. The Lambda handlers parse `custom:role` from JWT claims, find `Admin` in the array, and grant access.",
+      "evidence": [
+        "lib/authorization/index.ts:33 — `'role': new cognito.StringAttribute({ minLen: 0, maxLen: 30, mutable: true })`",
+        "lib/authorization/index.ts:67-71 — `new UserPoolClient(this, 'UserPoolClient', { userPool })` with no writeAttributes restriction",
+        "lib/chatbot-api/functions/knowledge-management/upload-s3/index.mjs:11 — `const roles = JSON.parse(claims['custom:role'])`",
+        "lib/chatbot-api/functions/feedback-handler/lambda_function.py:26 — `roles = json.loads(claims['custom:role'])`",
+        "lib/chatbot-api/functions/knowledge-management/delete-s3/lambda_function.py:9 — same admin check pattern"
+      ],
+      "remediation": "Restrict the `writeAttributes` on the UserPoolClient to prevent users from modifying the `custom:role` attribute:\n\n```typescript\nconst userPoolClient = new UserPoolClient(this, 'UserPoolClient', {\n  userPool,\n  readAttributes: new cognito.ClientAttributes()\n    .withStandardAttributes({ email: true })\n    .withCustomAttributes('role'),\n  writeAttributes: new cognito.ClientAttributes()\n    .withStandardAttributes({ email: true }),\n  // custom:role is NOT in writeAttributes, so users cannot modify it\n});\n```\n\nAdditionally, consider making the `custom:role` attribute immutable (`mutable: false`) if it should only be set at user creation time by an admin.",
+      "poc_video_notes": "PoC video not feasible — requires a deployed Cognito User Pool with active users. The exploit is a single AWS CLI command (`update-user-attributes`) followed by re-authentication."
+    },
+    {
+      "severity": "medium",
+      "location": "lib/user-interface/app/public/aws-exports.json:1-17",
+      "description": "**Sensitive infrastructure configuration committed to the repository.** The `aws-exports.json` file contains live AWS resource identifiers: Cognito User Pool ID (`us-east-1_LEQfhMbDU`), User Pool Client ID (`2sngg6r46jfhjpmm4g5mhgk48h`), OAuth domain, HTTP API endpoint, and WebSocket endpoint. This file is checked into Git history and persists even if deleted later.",
+      "impact": "Exposes the full attack surface of the deployed application. Combined with the privilege escalation finding (Finding 2), an attacker with repo access can identify the exact Cognito pool and API endpoints to target. The API endpoints are publicly accessible. While self-signup is disabled, this information significantly lowers the barrier for targeted attacks.",
+      "verified": true,
+      "attack_path": "1. Attacker clones the repository (or views the file in git history).\n2. Attacker obtains Cognito User Pool ID, Client ID, OAuth domain, and API endpoints.\n3. Attacker can now enumerate the authentication configuration and API surface.\n4. If the attacker has (or obtains) valid credentials, they can use the exposed endpoints directly.\n5. API endpoints are confirmed accessible at `https://crag1kq2yi.execute-api.us-east-1.amazonaws.com/` and `wss://9fjk71ctsi.execute-api.us-east-1.amazonaws.com/prod`.",
+      "evidence": [
+        "lib/user-interface/app/public/aws-exports.json:3 — `\"userPoolId\":\"us-east-1_LEQfhMbDU\"`",
+        "lib/user-interface/app/public/aws-exports.json:4 — `\"userPoolWebClientId\":\"2sngg6r46jfhjpmm4g5mhgk48h\"`",
+        "lib/user-interface/app/public/aws-exports.json:14 — `\"httpEndpoint\":\"https://crag1kq2yi.execute-api.us-east-1.amazonaws.com/\"`",
+        "lib/user-interface/app/public/aws-exports.json:15 — `\"wsEndpoint\":\"wss://9fjk71ctsi.execute-api.us-east-1.amazonaws.com/prod\"`"
+      ],
+      "remediation": "1. Remove `aws-exports.json` from the repository and add it to `.gitignore`.\n2. Use `git filter-branch` or `git filter-repo` to purge it from Git history.\n3. Generate `aws-exports.json` at deploy time from CDK stack outputs (the CDK already outputs these values).\n4. Consider rotating the Cognito User Pool Client if this is a public repository.\n5. The CDK already creates this file during deployment via `user-interface/index.ts` — leverage this instead of committing a static file.",
+      "poc_video_notes": "No PoC video needed — the file is directly visible in the repository."
+    },
+    {
+      "severity": "medium",
+      "location": "lib/chatbot-api/opensearch/opensearch.ts:42-46",
+      "description": "**OpenSearch Serverless collection exposed via public network policy.** The OpenSearch Serverless network security policy is configured with `AllowFromPublic: true`, making both the collection endpoint and dashboard accessible from the public internet. While IAM-based data access policies provide a secondary layer of protection, the public network exposure unnecessarily increases the attack surface.",
+      "impact": "The OpenSearch Serverless collection (containing the Bedrock Knowledge Base vector index) is accessible from any IP address on the internet. An attacker who compromises or obtains valid IAM credentials (e.g., via the Lambda execution role or the Knowledge Base role) can directly access the vector store without needing to be on a private network. This also means the collection is scannable by automated tools.",
+      "verified": true,
+      "attack_path": "1. Attacker identifies the OpenSearch Serverless collection endpoint from CDK outputs or infrastructure enumeration.\n2. The network policy allows connections from any public IP address (`AllowFromPublic: true`).\n3. If the attacker obtains IAM credentials with `aoss:*` permissions (e.g., from a compromised Lambda, SSRF, or leaked credentials), they can directly read/write to the vector index.\n4. The data access policy grants permissions to the index function role, the Knowledge Base role, and the entire AWS account principal — any compromised role in the account could access the collection.",
+      "evidence": [
+        "lib/chatbot-api/opensearch/opensearch.ts:45 — `policy: '[{...\"AllowFromPublic\":true}]'`",
+        "lib/chatbot-api/opensearch/opensearch.ts:92 — Data access policy includes `new iam.AccountPrincipal(this.account).arn` granting access to any IAM principal in the account",
+        "lib/chatbot-api/opensearch/opensearch.ts:127-131 — Index function role has `aoss:*` permissions"
+      ],
+      "remediation": "Restrict the network policy to VPC endpoints or specific CIDR ranges rather than allowing public access:\n\n```typescript\nconst networkPolicy = new opensearchserverless.CfnSecurityPolicy(scope, 'OSSNetworkPolicy', {\n  name: `${stackName.toLowerCase().slice(0,10)}-oss-network-policy`,\n  type: 'network',\n  policy: JSON.stringify([{\n    Rules: [\n      { ResourceType: 'dashboard', Resource: [`collection/${this.collectionName}`] },\n      { ResourceType: 'collection', Resource: [`collection/${this.collectionName}`] }\n    ],\n    AllowFromPublic: false,\n    SourceVPCEs: ['vpce-xxxxxxxxx']  // Use a VPC endpoint\n  }])\n});\n```\n\nAlso, restrict the data access policy principal to only the specific roles that need access, removing the broad `AccountPrincipal`.",
+      "poc_video_notes": "PoC video not feasible — requires the deployed OpenSearch collection endpoint and valid IAM credentials."
+    }
+  ]
+}
