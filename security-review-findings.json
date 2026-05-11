@@ -1,0 +1,65 @@
+{
+  "scan_metadata": {
+    "repository": "DB-25/vct-gen-ai",
+    "branch": "cursor/at-rest-security-review-68d2",
+    "scan_type": "at-rest-security-review",
+    "scan_date": "2026-05-11T17:03:00Z"
+  },
+  "summary": {
+    "total_findings": 3,
+    "critical": 0,
+    "high": 1,
+    "medium": 2
+  },
+  "findings": [
+    {
+      "severity": "high",
+      "location": "lib/chatbot-api/functions/session-handler/lambda_function.py:485-560",
+      "description": "**Broken Access Control (IDOR) on Session Handler**: The session handler Lambda accepts `user_id` from the HTTP request body without verifying it matches the authenticated user's identity from the JWT token claims. The `HttpJwtAuthorizer` on the HTTP API validates the JWT but the handler never extracts the `sub` claim (or any identity) from `event.requestContext.authorizer.jwt.claims`. Any authenticated user can read, modify, or delete another user's chat sessions, team compositions, and map data by supplying a different `user_id` in the request body. The same issue extends to the WebSocket chat handler (`index.mjs`), which takes `user_id` from the WebSocket message body rather than the authorizer context.",
+      "impact": "Any authenticated user can access, modify, or delete any other user's chat sessions, team compositions, saved maps, and chat history. This constitutes a complete authorization bypass for all user data in the application.",
+      "verified": true,
+      "attack_path": "1. Attacker registers an account and authenticates via Cognito, obtaining a valid JWT.\n2. Attacker sends a POST request to `/user-session` with `Authorization: Bearer <own_jwt>` and a body containing `{\"operation\": \"list_sessions_by_user_id\", \"user_id\": \"<victim_user_id>\"}`.\n3. The `HttpJwtAuthorizer` validates the JWT (passes - token is valid) but doesn't enforce that the body's `user_id` matches the token's `sub` claim.\n4. The session handler Lambda trusts the `user_id` from the body and returns the victim's session list.\n5. Attacker can then use any returned `session_id` with `get_session`, `update_session`, `delete_session`, `get_team_composition`, or `save_team_composition` operations to fully access and manipulate the victim's data.\n6. Via WebSocket: After connecting with a valid JWT, the attacker sends a `getChatbotResponse` message with another user's `user_id`, causing the chat handler to save sessions under the victim's account.",
+      "evidence": [
+        "lib/chatbot-api/functions/session-handler/lambda_function.py:487 - user_id taken from event body",
+        "lib/chatbot-api/functions/session-handler/lambda_function.py:496 - user_id used directly without verification",
+        "lib/chatbot-api/index.ts:88-94 - HTTP route for /user-session uses httpAuthorizer but handler ignores claims",
+        "lib/chatbot-api/functions/websocket-chat/index.mjs:865 - user_id taken from WebSocket message body",
+        "lib/chatbot-api/functions/websocket-chat/index.mjs:1104 - user_id passed directly to session operations"
+      ],
+      "remediation": "Extract the authenticated user's identity from the JWT claims in every Lambda handler and use it as the authoritative `user_id`, ignoring any client-supplied value.\n\nFor the HTTP API session handler:\n```python\ndef lambda_handler(event, context):\n    # Extract user_id from JWT claims instead of request body\n    claims = event.get('requestContext', {}).get('authorizer', {}).get('jwt', {}).get('claims', {})\n    authenticated_user_id = claims.get('sub')\n    if not authenticated_user_id:\n        return {'statusCode': 401, 'body': json.dumps('Unauthorized')}\n    \n    data = json.loads(event['body'], parse_float=Decimal)\n    # Override any client-supplied user_id\n    data['user_id'] = authenticated_user_id\n```\n\nFor the WebSocket chat handler, extract the `principalId` from the connection's authorizer context and use it instead of the client-supplied `user_id` in messages.",
+      "poc_video_notes": "PoC video not feasible as it requires a deployed instance with active user accounts."
+    },
+    {
+      "severity": "medium",
+      "location": "lib/authorization/websocket-api-authorizer/lambda_function.py:10",
+      "description": "**JWT Token Logged to CloudWatch**: The WebSocket Lambda authorizer logs the raw JWT token to CloudWatch Logs via `print(token)` on line 10. JWT tokens contain the user's identity, claims, and a cryptographic signature that allows bearer authentication. Logging these tokens to CloudWatch creates a secondary credential store that bypasses normal token lifecycle management.",
+      "impact": "Anyone with CloudWatch Logs read access for this Lambda function (developers, operators, compromised IAM roles, or misconfigured log sharing) can extract valid user JWT tokens and replay them for session hijacking. Tokens remain valid until their `exp` claim expires. CloudWatch Logs retention may keep tokens available long after they should have expired.",
+      "verified": true,
+      "attack_path": "1. A user connects to the WebSocket API with their JWT token in the query string.\n2. The authorizer Lambda prints the raw token: `print(token)` (line 10).\n3. The token is written to the Lambda's CloudWatch Logs group.\n4. An attacker with CloudWatch Logs read access (e.g., a developer with `logs:GetLogEvents`, a compromised CI/CD role, or over-permissive IAM) reads the log group.\n5. The attacker extracts the JWT token from the log entry.\n6. The attacker replays the token to authenticate as the victim user on both the HTTP API and WebSocket API until the token expires.",
+      "evidence": [
+        "lib/authorization/websocket-api-authorizer/lambda_function.py:10 - print(token)",
+        "lib/authorization/websocket-api-authorizer/lambda_function.py:23 - print(key_dict) also leaks JWK key data"
+      ],
+      "remediation": "Remove all `print()` statements that log sensitive data:\n```python\ndef lambda_handler(event, context):\n    token = event['queryStringParameters']['Authorization']\n    # Remove: print(token)\n    # Remove: print(key_dict)\n    # Remove: print(headers)\n    # Remove: print(public_key)\n```\nIf debugging is needed, log only non-sensitive metadata (e.g., token length, issuer, expiration) and never the full token or key material.",
+      "poc_video_notes": "PoC video not feasible as it requires access to a deployed CloudWatch Logs group."
+    },
+    {
+      "severity": "medium",
+      "location": "lib/chatbot-api/functions/functions.ts:355-440",
+      "description": "**Overly Permissive IAM Policies — `s3:*` and `bedrock:*`**: Four Lambda functions (feedback handler, delete-s3, get-s3, upload-s3) are granted `s3:*` on their respective S3 buckets, and the KB sync function is granted `bedrock:*` on the knowledge base. Additionally, the chat handler has `bedrock:InvokeModel` and `bedrock:InvokeModelWithResponseStream` on resource `*` (all models). These wildcard permissions violate least privilege and significantly increase blast radius if any Lambda is compromised.",
+      "impact": "If any of the four `s3:*` Lambdas are compromised (e.g., via dependency supply chain attack or runtime vulnerability), the attacker gains full S3 control over the knowledge and feedback buckets — including modifying bucket policies, changing ACLs, exfiltrating all data, or deleting all objects. The `bedrock:*` grant allows deleting or modifying the knowledge base. The `bedrock:InvokeModel` on `*` allows invoking any Bedrock model in the account, enabling cost abuse or access to models the application shouldn't use.",
+      "verified": true,
+      "attack_path": "1. An attacker exploits a vulnerability in a dependency of any of the four Lambda functions (e.g., a compromised npm/pip package, or a prototype pollution in a Node.js handler).\n2. With code execution inside the Lambda, the attacker uses the Lambda's IAM role credentials.\n3. With `s3:*`, the attacker can: modify bucket policies to grant external access, exfiltrate all knowledge base documents and feedback data, delete all objects, or upload malicious content.\n4. With `bedrock:*`, the attacker can delete the knowledge base or modify its configuration.\n5. With `bedrock:InvokeModel` on `*`, the attacker can invoke any foundation model in the account for arbitrary purposes.",
+      "evidence": [
+        "lib/chatbot-api/functions/functions.ts:355-361 - feedbackHandler s3:* on feedback bucket",
+        "lib/chatbot-api/functions/functions.ts:375-381 - deleteS3Handler s3:* on knowledge bucket",
+        "lib/chatbot-api/functions/functions.ts:394-400 - getS3Handler s3:* on knowledge bucket",
+        "lib/chatbot-api/functions/functions.ts:434-440 - uploadS3Handler s3:* on knowledge bucket",
+        "lib/chatbot-api/functions/functions.ts:415-421 - kbSyncHandler bedrock:* on knowledge base",
+        "lib/chatbot-api/functions/functions.ts:266-273 - chatHandler bedrock:Invoke* on resource *"
+      ],
+      "remediation": "Replace wildcard IAM actions with the minimum required permissions for each function:\n\n```typescript\n// Feedback handler: only needs read/write, not full control\nfeedbackAPIHandlerFunction.addToRolePolicy(new iam.PolicyStatement({\n  effect: iam.Effect.ALLOW,\n  actions: ['s3:PutObject', 's3:GetObject'],\n  resources: [props.feedbackBucket.bucketArn + '/*']\n}));\n\n// Delete S3: only needs delete\ndeleteS3APIHandlerFunction.addToRolePolicy(new iam.PolicyStatement({\n  effect: iam.Effect.ALLOW,\n  actions: ['s3:DeleteObject'],\n  resources: [props.knowledgeBucket.bucketArn + '/*']\n}));\n\n// Get S3: only needs list\ngetS3APIHandlerFunction.addToRolePolicy(new iam.PolicyStatement({\n  effect: iam.Effect.ALLOW,\n  actions: ['s3:ListBucket'],\n  resources: [props.knowledgeBucket.bucketArn]\n}));\n\n// Upload S3: only needs put\nuploadS3APIHandlerFunction.addToRolePolicy(new iam.PolicyStatement({\n  effect: iam.Effect.ALLOW,\n  actions: ['s3:PutObject'],\n  resources: [props.knowledgeBucket.bucketArn + '/*']\n}));\n\n// KB Sync: only needs ingestion\nkbSyncAPIHandlerFunction.addToRolePolicy(new iam.PolicyStatement({\n  effect: iam.Effect.ALLOW,\n  actions: ['bedrock:StartIngestionJob', 'bedrock:ListIngestionJobs'],\n  resources: [props.knowledgeBase.attrKnowledgeBaseArn]\n}));\n\n// Chat: scope to specific model ARN\nwebsocketAPIFunction.addToRolePolicy(new iam.PolicyStatement({\n  effect: iam.Effect.ALLOW,\n  actions: ['bedrock:InvokeModelWithResponseStream', 'bedrock:InvokeModel'],\n  resources: [\n    `arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-3-5-sonnet-*`,\n    `arn:aws:bedrock:us-east-1::foundation-model/mistral.mistral-7b-instruct-*`\n  ]\n}));\n```",
+      "poc_video_notes": "PoC video not feasible as exploiting this requires a separate Lambda compromise vector."
+    }
+  ]
+}
